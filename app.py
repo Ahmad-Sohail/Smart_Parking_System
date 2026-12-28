@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -10,11 +11,35 @@ st.title("Smart Parking System — Image Dashboard")
 st.caption("Upload a parking-lot image to detect vehicles, estimate occupancy, and inspect slot mapping.")
 
 VEHICLE_CLASSES = {"bicycle", "car", "motorcycle", "bus", "truck"}
+BASE_DIR = Path(__file__).resolve().parent
+
+
+def resolve_model_path(raw_path: str) -> Path:
+    p = Path(raw_path.strip())
+    if p.is_absolute():
+        return p
+    # Pehle app.py ke folder ke relative check karo, phir current working dir
+    candidate = BASE_DIR / p
+    if candidate.exists():
+        return candidate
+    return p
 
 
 @st.cache_resource
-def load_model(model_path: str) -> YOLO:
-    return YOLO(model_path)
+def load_model(resolved_path_str: str) -> YOLO:
+    path = Path(resolved_path_str)
+    if not path.exists():
+        models_dir = BASE_DIR / "models"
+        found = [f.name for f in models_dir.iterdir()] if models_dir.exists() else []
+        raise FileNotFoundError(
+            f"File nahi mili: {path} | BASE_DIR: {BASE_DIR} | models/ files: {found}"
+        )
+    size_bytes = path.stat().st_size
+    if size_bytes < 1024:
+        raise ValueError(
+            f"{path} sirf {size_bytes} bytes ki hai (shyad Git LFS pointer ya incomplete upload hai)."
+        )
+    return YOLO(str(path))
 
 
 def point_in_polygon(x: float, y: float, polygon: list[list[float]]) -> bool:
@@ -35,7 +60,14 @@ def point_in_polygon(x: float, y: float, polygon: list[list[float]]) -> bool:
 
 with st.sidebar:
     st.header("Model & Inference Settings")
-    model_path = st.text_input("Model path (.pt)", value="models/best.pt")
+
+    models_dir = BASE_DIR / "models"
+    pt_files = sorted(models_dir.glob("*.pt")) if models_dir.exists() else []
+    default_path = "models/best.pt"
+    if pt_files and not (models_dir / "best.pt").exists():
+        default_path = f"models/{pt_files[0].name}"
+
+    model_path = st.text_input("Model path (.pt)", value=default_path)
     conf = st.slider("Confidence threshold", 0.1, 0.9, 0.35, 0.05)
     total_slots_fallback = st.number_input(
         "Total parking slots (if no slot JSON uploaded)",
@@ -46,6 +78,17 @@ with st.sidebar:
     )
     slots_file = st.file_uploader("Optional parking slots JSON", type=["json"])
 
+    with st.expander("Debug / Path Info"):
+        st.write("BASE_DIR:", str(BASE_DIR))
+        st.write("CWD:", str(Path.cwd()))
+        st.write("models/ exists:", models_dir.exists())
+        if models_dir.exists():
+            files_info = [
+                {"name": f.name, "size_mb": round(f.stat().st_size / (1024 * 1024), 2)}
+                for f in sorted(models_dir.iterdir())
+            ]
+            st.dataframe(pd.DataFrame(files_info), hide_index=True)
+
 uploaded_image = st.file_uploader(
     "Upload parking-lot image", type=["jpg", "jpeg", "png", "webp"]
 )
@@ -54,8 +97,9 @@ if uploaded_image is not None:
     image = Image.open(uploaded_image).convert("RGB")
     img_np = np.array(image)
 
+    resolved_path = resolve_model_path(model_path)
     try:
-        model = load_model(model_path)
+        model = load_model(str(resolved_path))
     except Exception as exc:
         st.error(f"Model load nahi ho saka (`{model_path}`): {exc}")
         st.stop()
